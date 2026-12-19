@@ -307,13 +307,9 @@ fn export(path: &Path, name: &str, folder: impl FnOnce() -> Option<PathBuf>) {
     save_to(&folder, name, cropped.as_deref().unwrap_or(jpeg));
 }
 
-/// `path` (NUL-terminated or not) when the export is on and it is a photo
-/// file. Every path the title opens for writing comes here, so nothing is
-/// allocated before both are known.
+/// `path` (NUL-terminated or not) when it is a photo file. Every path the
+/// title opens for writing comes here, so nothing is allocated for others.
 fn photo(path: &[u16]) -> Option<PathBuf> {
-    if !enabled() {
-        return None;
-    }
     let path = path.strip_suffix(&[0]).unwrap_or(path);
     let slash = |&c: &u16| c == u16::from(b'\\') || c == u16::from(b'/');
     let name = &path[path.iter().rposition(slash).map_or(0, |i| i + 1)..];
@@ -325,12 +321,12 @@ fn photo(path: &[u16]) -> Option<PathBuf> {
 
 /// The title opened `path` for writing and got `handle`.
 pub(super) fn opened(handle: usize, path: &[u16]) {
+    if !enabled() {
+        return;
+    }
     let Some(path) = photo(path) else {
         return;
     };
-    // SAFETY: plain thread-local accessors. The title may still ask whether
-    // its open found an existing file (`ERROR_ALREADY_EXISTS`).
-    let last_error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
     tracing::debug!(path = %path.display(), "snapmatic: the title opens a photo file for writing");
     let (id, replaced) = track(handle, path.clone());
     // Its close was missed, so nothing else will export it, unless the title
@@ -346,8 +342,6 @@ pub(super) fn opened(handle: usize, path: &[u16]) {
     if let Err(e) = late {
         tracing::warn!(%e, "snapmatic: no late export; cannot start its thread");
     }
-    // SAFETY: as above.
-    unsafe { windows_sys::Win32::Foundation::SetLastError(last_error) };
 }
 
 /// Adds an open to `OPEN` and returns its id, with the path of an entry
@@ -379,22 +373,30 @@ pub(super) fn closing(handle: usize) -> Option<PathBuf> {
     untrack(|o| o.handle == handle)
 }
 
-/// Exports the open `id` if its close has not been seen.
+/// Exports the open `id` if its close has not been seen. The open stays
+/// tracked: the title may still be writing, and its close then exports the
+/// finished file (a photo already saved is not saved again).
 fn late(id: u64) -> Option<JoinHandle<()>> {
-    let path = untrack(|o| o.id == id)?;
-    tracing::info!(path = %path.display(), "snapmatic: close not seen; exporting what is there");
+    let path = {
+        let open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        open.iter().find(|o| o.id == id)?.path.clone()
+    };
+    tracing::info!(path = %path.display(), "snapmatic: close not seen yet; exporting what is there");
     finished(path)
 }
 
 /// A file was renamed to `path`: complete, if it is a photo file.
 pub(super) fn renamed(path: &[u16]) -> Option<JoinHandle<()>> {
+    if !enabled() {
+        return None;
+    }
     finished(photo(path)?)
 }
 
 /// Exports the photo file at `path` on a detached thread.
 pub(super) fn finished(path: PathBuf) -> Option<JoinHandle<()>> {
     let name = path.file_name()?.to_str()?.to_owned();
-    tracing::info!(path = %path.display(), "snapmatic: the title closed a photo file; exporting it");
+    tracing::info!(path = %path.display(), "snapmatic: exporting a photo file");
     std::thread::Builder::new()
         .name("snapmatic-export".into())
         .spawn(move || export(&path, &name, super::display::snapmatic_folder))
@@ -478,17 +480,15 @@ fn wide(path: &str) -> Vec<u16> {
 
 #[test]
 fn an_open_photo_file_is_handed_over_once_when_closed() {
-    opened(0xA001, &wide(r"Z:\none\GA412_1"));
-    opened(0xA002, &wide(r"Z:\none\GA812_1"));
-    opened(0xA003, &wide(r"Z:\none\settings"));
-    assert_eq!(closing(0xA001), Some(PathBuf::from(r"Z:\none\GA412_1")));
-    assert_eq!(closing(0xA001), None);
+    let path = PathBuf::from(r"Z:\none\GA412_1");
+    track(0xA001, path.clone());
     assert_eq!(closing(0xA002), None);
-    assert_eq!(closing(0xA003), None);
+    assert_eq!(closing(0xA001), Some(path));
+    assert_eq!(closing(0xA001), None);
 }
 
 #[test]
-fn a_late_export_takes_only_its_own_open() {
+fn a_late_export_reads_only_its_own_open_and_leaves_it_to_its_close() {
     let (a, b) = (PathBuf::from(r"Z:\none\GA412_2"), PathBuf::from(r"Z:\none\GA412_3"));
     // Closed, then the handle value is reused: the first open's late export
     // must leave the second open to its own close.
@@ -499,10 +499,11 @@ fn a_late_export_takes_only_its_own_open() {
     assert!(late(first).is_none());
     assert_eq!(closing(0xB001), Some(b.clone()));
     assert!(late(second).is_none());
-    // Never closed: the late export takes it, and a later close finds nothing.
-    let (third, _) = track(0xB001, b);
+    // Still open: exported late, and again by its close, as the title may
+    // not have finished the file before.
+    let (third, _) = track(0xB001, b.clone());
     late(third).expect("exported late").join().unwrap();
-    assert_eq!(closing(0xB001), None);
+    assert_eq!(closing(0xB001), Some(b));
 }
 
 #[test]
@@ -517,11 +518,12 @@ fn a_reused_handle_value_replaces_the_open_whose_close_was_missed() {
 }
 
 #[test]
-fn only_a_file_renamed_to_a_photo_name_is_exported() {
-    renamed(&wide(r"Z:\none\GA412_6")).expect("exported").join().unwrap();
-    assert!(renamed(&wide("GA412_6")).is_some());
-    assert!(renamed(&wide(r"Z:\none\GA812_6")).is_none());
-    assert!(renamed(&wide(r"Z:\GA412_6\other")).is_none());
+fn only_a_path_whose_file_name_is_a_photo_is_exported() {
+    assert_eq!(photo(&wide(r"Z:\none\GA412_6")), Some(PathBuf::from(r"Z:\none\GA412_6")));
+    assert_eq!(photo(&wide("GA412_6")), Some(PathBuf::from("GA412_6")));
+    assert_eq!(photo(&wide(r"Z:\none\GA812_6")), None);
+    assert_eq!(photo(&wide(r"Z:\none\settings")), None);
+    assert_eq!(photo(&wide(r"Z:\GA412_6\other")), None);
 }
 
 #[test]

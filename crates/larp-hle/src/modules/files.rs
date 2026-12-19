@@ -297,6 +297,18 @@ pub extern "system" fn CreateFileW(
     file
 }
 
+/// Runs `f`, what the layer does after a host call, and leaves the title the
+/// last error that call set.
+fn keep_last_error<T>(f: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    // SAFETY: plain thread-local accessors.
+    let error = unsafe { GetLastError() };
+    let out = f();
+    // SAFETY: as above.
+    unsafe { SetLastError(error) };
+    out
+}
+
 /// Tells the Snapmatic export about a path the title opened for writing
 /// (redirected to the host or not); it acts on photo files only.
 fn opened_for_write(access: u32, file: Handle, path: Option<&[u16]>) {
@@ -306,7 +318,7 @@ fn opened_for_write(access: u32, file: Handle, path: Option<&[u16]>) {
         && file as isize != -1
         && let Some(path) = path
     {
-        super::snapmatic::opened(file as usize, path);
+        keep_last_error(|| super::snapmatic::opened(file as usize, path));
     }
 }
 
@@ -317,7 +329,7 @@ pub extern "system" fn CloseHandle(handle: Handle) -> i32 {
     let photo = super::snapmatic::closing(handle as usize);
     let closed = host!("kernel32.dll", "CloseHandle": extern "system" fn(Handle) -> i32)(handle);
     if let Some(photo) = photo {
-        super::snapmatic::finished(photo);
+        keep_last_error(|| super::snapmatic::finished(photo));
     }
     closed
 }
@@ -355,9 +367,11 @@ pub extern "system" fn CreateFileA(
                 flags,
                 template,
             );
-            if super::snapmatic::enabled() {
-                opened_for_write(access, file, ansi(path).as_deref());
-            }
+            keep_last_error(|| {
+                if super::snapmatic::enabled() {
+                    opened_for_write(access, file, ansi(path).as_deref());
+                }
+            });
             file
         }
     }
@@ -532,7 +546,7 @@ pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32)
     if moved != 0
         && let Some(path) = to.path()
     {
-        super::snapmatic::renamed(path);
+        keep_last_error(|| super::snapmatic::renamed(path));
     }
     moved
 }
@@ -883,4 +897,31 @@ pub(crate) fn module() -> HleModule {
             },
         ],
     }
+}
+
+#[test]
+fn the_title_keeps_the_last_error_of_its_own_open() {
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, SetLastError};
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    // SAFETY: plain thread-local accessors.
+    let after = |f: &dyn Fn()| unsafe {
+        SetLastError(ERROR_ALREADY_EXISTS);
+        f();
+        GetLastError()
+    };
+    // Whatever the layer's own calls leave (an unset variable is 203).
+    let clobber = || keep_last_error(|| drop(std::env::var_os("LARP_NO_SUCH_VARIABLE")));
+    assert_eq!(after(&clobber), ERROR_ALREADY_EXISTS);
+    let path: Vec<u16> = r"Z:\none\settings".encode_utf16().collect();
+    let opened = || opened_for_write(GENERIC_WRITE, 0xD001 as Handle, Some(&path));
+    assert_eq!(after(&opened), ERROR_ALREADY_EXISTS);
+    // An open that fails keeps the host's own error.
+    let missing = std::ffi::CString::new(std::env::temp_dir().join("larp-no-such-file").to_str().unwrap()).unwrap();
+    let failed = || {
+        let none = std::ptr::null_mut();
+        let file = CreateFileA(missing.as_ptr(), GENERIC_WRITE, 0, none, OPEN_EXISTING, 0, none);
+        assert_eq!(file as isize, -1);
+    };
+    assert_eq!(after(&failed), ERROR_FILE_NOT_FOUND);
 }
